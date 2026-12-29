@@ -3170,9 +3170,34 @@ extension QwenMetalModel {
         state.position += processed
         activeStepCounters?.tokensProcessed += processed
 
-        guard projectLogits else { return [] }
-        return readLogits()
+        // Measurement build only: SWIFTLET_DUMP_LOGITS=<file> appends the
+        // vocabulary logits after every prompt token, through the same final
+        // norm + single-row projection the last token gets.
+        let tail = projectLogits ? readLogits() : []
+        if let out = Self.logitsDump {
+            for (c, chunk) in chunks.enumerated() {
+                prefillHiddenBuf = hidden[c]
+                for t in 0..<chunk.count {
+                    let (cb, enc) = beginStepCommandBuffer()
+                    try encFinalLMHead(enc, slot: prefillSlot(t))
+                    enc.endEncoding()
+                    commitAndWait(cb)
+                    try out.write(contentsOf: Data(bytes: logitsBuf.contents(), count: cfg.vocabSize * 4))
+                }
+            }
+            if projectLogits {
+                FileHandle.standardError.write(Data("dump: last row equals the normal logits: \(readLogits() == tail)\n".utf8))
+            }
+        }
+        return tail
     }
+
+    static let logitsDump: FileHandle? = {
+        guard let path = ProcessInfo.processInfo.environment["SWIFTLET_DUMP_LOGITS"] else { return nil }
+        guard FileManager.default.createFile(atPath: path, contents: nil),
+              let file = FileHandle(forWritingAtPath: path) else { fatalError("cannot write \(path)") }
+        return file
+    }()
 
     /// One DeltaNet layer over the whole chunk (S1b token batching): one
     /// batched input norm, then one batched dispatch per in_proj tensor
